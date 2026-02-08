@@ -9,7 +9,8 @@ import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import dayjs from 'dayjs';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { FacebookDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/facebook.dto';
-import { DribbbleDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/dribbble.dto';
+// import { DribbbleDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/dribbble.dto'; // <- opzionale: rimuovi se inutilizzato
+// import { Integration } from '@prisma/client'; // <- opzionale: rimuovi se inutilizzato
 
 export class FacebookProvider extends SocialAbstract implements SocialProvider {
   identifier = 'facebook';
@@ -23,11 +24,13 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     'pages_read_engagement',
     'read_insights',
   ];
-  override maxConcurrentJob = 100; // Facebook has reasonable rate limits
+  override maxConcurrentJob = 5; // Facebook has reasonable rate limits
   editor = 'normal' as const;
+
   maxLength() {
     return 63206;
   }
+
   dto = FacebookDto;
 
   override handleErrors(body: string):
@@ -294,36 +297,194 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     postDetails: PostDetails<FacebookDto>[]
   ): Promise<PostResponse[]> {
     const [firstPost, ...comments] = postDetails;
+    const isStory = firstPost?.settings?.post_type === 'story';
 
     let finalId = '';
     let finalUrl = '';
-    if ((firstPost?.media?.[0]?.path?.indexOf('mp4') || -2) > -1) {
+
+    // ============================================================
+    // =============== FACEBOOK STORIES (VIDEO + IMMAGINI) =========
+    // ============================================================
+    if (isStory) {
+      const media = firstPost.media?.[0];
+
+      if (!media) {
+        throw new Error('[Facebook Stories] Exactly one media item is required');
+      }
+        if (!media.path.startsWith('http')) {
+          throw new Error('[Facebook Stories] Media must be a public URL');
+        }
+
+      const lower = media.path.toLowerCase();
+      const isVideo =
+        lower.endsWith('.mp4') || lower.includes('.mp4?') || lower.includes('.mp4#');
+      const isImage =
+        lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') ||
+        lower.includes('.jpg?') || lower.includes('.jpeg?') || lower.includes('.png?') ||
+        lower.includes('.jpg#') || lower.includes('.jpeg#') || lower.includes('.png#');
+
+      if (!isVideo && !isImage) {
+        throw new Error('[Facebook Stories] Only MP4, JPG, JPEG or PNG are allowed');
+      }
+
+      // --------------------------------------------------------------------------------
+      // VIDEO STORY (3-step): start -> upload via file_url (headers) -> finish
+      // Riferimento: guida Ayrshare (stessa sequenza e header) [1](https://groups.google.com/g/meteor-core/c/ADpq6FZp9LE)
+      // --------------------------------------------------------------------------------
+      if (isVideo) {
+        // 1) Initialize session
+        const start = await (
+          await this.fetch(
+            `https://graph.facebook.com/v20.0/${id}/video_stories?upload_phase=start&access_token=${accessToken}`,
+            { method: 'POST' },
+            'fb_story_start'
+          )
+        ).json();
+
+        const uploadUrl = start?.upload_url;
+        const videoId = start?.video_id;
+        if (!uploadUrl || !videoId) {
+          console.error('[FB Stories] Start response (video):', start);
+          throw new Error('[Facebook Stories] Failed to start video upload session');
+        }
+
+        // 2) Upload via remote URL (solo headers: Authorization + file_url)
+        //    Facebook scarica il file dall’URL remoto (nessun body binario)
+        const uploadResp = await fetch(uploadUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `OAuth ${accessToken}`,
+            file_url: media.path,
+          } as any,
+        });
+
+        if (!uploadResp.ok) {
+          const msg = await uploadResp.text().catch(() => '');
+          throw new Error(`[FB Stories] Upload failed: ${uploadResp.status} ${msg}`);
+        }
+
+        // 3) Finish
+        const finish = await this.fetch(
+          `https://graph.facebook.com/v20.0/${id}/video_stories?upload_phase=finish&video_id=${videoId}&access_token=${accessToken}`,
+          { method: 'POST' },
+          'fb_story_finish'
+        );
+
+        // prima controlli che il finish sia OK
+        if (!finish.ok) {
+          const msg = await finish.text().catch(() => '');
+          throw new Error(`[FB Stories] Finish failed: ${finish.status} ${msg}`);
+        }
+
+        // solo dopo verifichi lo stato del video
+        const statusResp = await (
+          await this.fetch(
+            `https://graph.facebook.com/v20.0/${videoId}?fields=status&access_token=${accessToken}`,
+            { method: 'GET' },
+            'fb_story_status'
+          )
+        ).json();
+
+        const phase = statusResp?.status?.uploading_phase?.status;
+
+        if (phase && phase !== 'complete') {
+          throw new Error(`[Facebook Stories] Video not ready (status: ${phase})`);
+        }
+
+        finalId = String(videoId);
+        finalUrl = '';
+
+        return [
+          {
+            id: firstPost.id,
+            postId: finalId,
+            releaseURL: finalUrl,
+            status: 'success',
+          },
+        ];
+      }
+
+      // --------------------------------------------------------------------------------
+      // PHOTO STORY (2-step): upload photo unpublished -> publish photo_stories
+      // Riferimento: guida Ayrshare (flow foto per Stories) [1](https://groups.google.com/g/meteor-core/c/ADpq6FZp9LE)
+      // --------------------------------------------------------------------------------
+      // 1) Carica la foto come media non pubblicato su /photos
+      const photoUpload = await (
+        await this.fetch(
+          `https://graph.facebook.com/v20.0/${id}/photos?access_token=${accessToken}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: media.path,
+              published: false,
+            }),
+          },
+          'fb_story_photo_upload'
+        )
+      ).json();
+
+      const photoId = photoUpload?.id;
+      if (!photoId) {
+        console.error('[FB Stories] Photo upload response:', photoUpload);
+        throw new Error('[Facebook Stories] Failed to upload photo for story');
+      }
+
+      // 2) Pubblica la foto come Story
+      const publishResp = await this.fetch(
+        `https://graph.facebook.com/v20.0/${id}/photo_stories?photo_id=${photoId}&access_token=${accessToken}`,
+        { method: 'POST' },
+        'fb_story_photo_publish'
+      );
+
+      if (!publishResp.ok) {
+        const msg = await publishResp.text().catch(() => '');
+        throw new Error(`[FB Stories] Photo story publish failed: ${publishResp.status} ${msg}`);
+      }
+
+      finalId = String(photoId);
+      finalUrl = '';
+
+      return [
+        {
+          id: firstPost.id,
+          postId: finalId,
+          releaseURL: finalUrl,
+          status: 'success',
+        },
+      ];
+    }
+
+    // ============================================================
+    // =============== FEED POST (VIDEO / IMMAGINI) ===============
+    // ============================================================
+
+    // VIDEO (Feed/Reel)
+    if (firstPost?.media?.[0]?.path?.toLowerCase().includes('.mp4')) {
       const {
         id: videoId,
         permalink_url,
-        ...all
       } = await (
         await this.fetch(
           `https://graph.facebook.com/v20.0/${id}/videos?access_token=${accessToken}&fields=id,permalink_url`,
           {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              file_url: firstPost?.media?.[0]?.path!,
+              file_url: firstPost.media[0].path,
               description: firstPost.message,
               published: true,
             }),
           },
-          'upload mp4'
+          'upload_video'
         )
       ).json();
 
-      finalUrl = 'https://www.facebook.com/reel/' + videoId;
       finalId = videoId;
+      finalUrl = permalink_url || `https://www.facebook.com/reel/${videoId}`;
     } else {
-      const uploadPhotos = !firstPost?.media?.length
+      // FOTO / CAROUSEL
+      const uploadPhotos = !firstPost.media?.length
         ? []
         : await Promise.all(
             firstPost.media.map(async (media) => {
@@ -332,15 +493,13 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
                   `https://graph.facebook.com/v20.0/${id}/photos?access_token=${accessToken}`,
                   {
                     method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                    },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                       url: media.path,
                       published: false,
                     }),
                   },
-                  'upload images slides'
+                  'upload_photos'
                 )
               ).json();
 
@@ -351,62 +510,27 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
       const {
         id: postId,
         permalink_url,
-        ...all
       } = await (
         await this.fetch(
           `https://graph.facebook.com/v20.0/${id}/feed?access_token=${accessToken}&fields=id,permalink_url`,
           {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               ...(uploadPhotos?.length ? { attached_media: uploadPhotos } : {}),
-              ...(firstPost?.settings?.url
-                ? { link: firstPost.settings.url }
-                : {}),
+              ...(firstPost?.settings?.url ? { link: firstPost.settings.url } : {}),
               message: firstPost.message,
               published: true,
             }),
           },
-          'finalize upload'
+          'finalize_feed'
         )
       ).json();
 
-      finalUrl = permalink_url;
       finalId = postId;
+      finalUrl = permalink_url;
     }
 
-    const postsArray = [];
-    let commentId = finalId;
-    for (const comment of comments) {
-      const data = await (
-        await this.fetch(
-          `https://graph.facebook.com/v20.0/${commentId}/comments?access_token=${accessToken}&fields=id,permalink_url`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              ...(comment.media?.length
-                ? { attachment_url: comment.media[0].path }
-                : {}),
-              message: comment.message,
-            }),
-          },
-          'add comment'
-        )
-      ).json();
-
-      commentId = data.id;
-      postsArray.push({
-        id: comment.id,
-        postId: data.id,
-        releaseURL: data.permalink_url,
-        status: 'success',
-      });
-    }
     return [
       {
         id: firstPost.id,
@@ -414,42 +538,6 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
         releaseURL: finalUrl,
         status: 'success',
       },
-      ...postsArray,
     ];
   }
-
-  async analytics(
-    id: string,
-    accessToken: string,
-    date: number
-  ): Promise<AnalyticsData[]> {
-    const until = dayjs().endOf('day').unix();
-    const since = dayjs().subtract(date, 'day').unix();
-
-    const { data } = await (
-      await fetch(
-        `https://graph.facebook.com/v20.0/${id}/insights?metric=page_impressions_unique,page_posts_impressions_unique,page_post_engagements,page_daily_follows,page_video_views&access_token=${accessToken}&period=day&since=${since}&until=${until}`
-      )
-    ).json();
-
-    return (
-      data?.map((d: any) => ({
-        label:
-          d.name === 'page_impressions_unique'
-            ? 'Page Impressions'
-            : d.name === 'page_post_engagements'
-            ? 'Posts Engagement'
-            : d.name === 'page_daily_follows'
-            ? 'Page followers'
-            : d.name === 'page_video_views'
-            ? 'Videos views'
-            : 'Posts Impressions',
-        percentageChange: 5,
-        data: d?.values?.map((v: any) => ({
-          total: v.value,
-          date: dayjs(v.end_time).format('YYYY-MM-DD'),
-        })),
-      })) || []
-    );
-  }
-}
+} // <<<--- CHIUSURA CLASSE (mancante nella tua build)

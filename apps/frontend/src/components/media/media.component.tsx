@@ -443,7 +443,7 @@ export const MediaBox: FC<{
                         onClick={deleteImage(media)}
                       />
                     )}
-                    <div className="w-full h-full rounded-[6px] overflow-hidden">
+                    <div className="w-full h-full rounded-[6px] overflow-hidden relative">
                       {media.path.indexOf('mp4') > -1 ? (
                         <VideoFrame url={mediaDirectory.set(media.path)} />
                       ) : (
@@ -452,9 +452,14 @@ export const MediaBox: FC<{
                           height="100%"
                           className="w-full h-full object-cover"
                           src={mediaDirectory.set(media.path)}
-                          alt="media"
+                          alt={media.name || media.path.split('/').pop()}
                         />
                       )}
+
+                       {/* Nome file sotto l'anteprima */}
+                       <div className="absolute bottom-0 left-0 w-full text-center bg-black/40 text-white text-xs truncate">
+                         {decodeURIComponent(media.name || media.path.split('/').pop())}
+                       </div>
                     </div>
                   </div>
                 </div>
